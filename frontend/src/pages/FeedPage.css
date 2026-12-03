@@ -664,6 +664,41 @@
     white-space: nowrap;
     scroll-snap-align: start;
   }
+
+  /* Managing platforms: one platform per row, Follow button on the right,
+     instead of a sideways-scrolling row of names and buttons. */
+  .platform-list.managing {
+    flex-direction: column;
+    overflow-x: visible;
+    scroll-snap-type: none;
+    gap: 6px;
+    padding: 2px 10px 4px 0;
+  }
+
+  .platform-list.managing .platform-item {
+    flex: none;
+    width: 100%;
+    min-height: 44px;
+    padding: 4px 4px 4px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background: var(--bg-primary);
+  }
+
+  .platform-list.managing .platform-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .platform-list.managing .follow-toggle-btn {
+    min-width: 92px;
+    min-height: 36px;
+    font-size: 12px;
+  }
+
+  .reset-platforms-btn {
+    margin-right: 10px;
+  }
 }
 
 /* News For You order (Recommended / Newest) */

@@ -332,7 +332,7 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
               </button>
             </div>
 
-            <div className="platform-list">
+            <div className={`platform-list${isManagingPlatforms ? ' managing' : ''}`}>
               {platforms.map((platform) => {
                 const following = isFollowing(platform.id);
                 return (
