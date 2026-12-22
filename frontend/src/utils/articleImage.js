@@ -15,9 +15,12 @@ export const articleImageSources = (article = {}) => {
   if (!article.image) return [];
   const hasId = article.id !== undefined && article.id !== null;
   const stored = hasId ? `${API_URL}/api/articles/${encodeURIComponent(article.id)}/image` : null;
-  // Prefer our own stored copy when the server has one: it does not depend on
-  // the publisher being reachable or allowing the browser to load it.
-  const order = article.imageStored ? [stored, article.image] : [article.image, stored];
+  // Bernama often blocks browser hot-linking. Go through our backend first
+  // even before the feed's cache flag is refreshed; the endpoint can populate
+  // the cache on demand using Bernama's alternate image host.
+  const isBernama = String(article.source || '').toLowerCase().includes('bernama');
+  const preferStored = article.imageStored || isBernama;
+  const order = preferStored ? [stored, article.image] : [article.image, stored];
   return order.filter(Boolean);
 };
 

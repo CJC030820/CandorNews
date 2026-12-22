@@ -15,9 +15,15 @@ test('uses the stored copy first when the server has one', () => {
 });
 
 test('tries the publisher image first when no stored copy exists, then the stored copy', () => {
-  const { container } = render(<ArticleImage article={base} />);
-  expect(img(container).getAttribute('src')).toBe(base.image);
+  const article = { ...base, source: 'Free Malaysia Today' };
+  const { container } = render(<ArticleImage article={article} />);
+  expect(img(container).getAttribute('src')).toBe(article.image);
   fireEvent.error(img(container));
+  expect(img(container).getAttribute('src')).toBe(stored);
+});
+
+test('uses the backend copy first for Bernama even before the cache flag is refreshed', () => {
+  const { container } = render(<ArticleImage article={base} />);
   expect(img(container).getAttribute('src')).toBe(stored);
 });
 
