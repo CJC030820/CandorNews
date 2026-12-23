@@ -666,7 +666,7 @@ refresh_tasks = set()
 
 async def _execute_refresh(job_id, platforms):
     try:
-        stats = await news_worker.fetch_and_process_news(platforms)
+        stats = await news_worker.fetch_and_process_news(platforms, quick_refresh=True)
         refresh_jobs[job_id].update(status="failed" if stats.get("error") else "completed", stats=stats)
     except asyncio.CancelledError:
         refresh_jobs[job_id].update(status="failed", message="Server stopped; refresh again.")

@@ -179,7 +179,8 @@ class NewsFetcherService:
             logger.error(f"Error fetching from GNews: {_redact(e)}")
             return []
 
-    def fetch_from_rss(self, feed_url: str, known_urls: Optional[set] = None) -> List[Dict]:
+    def fetch_from_rss(self, feed_url: str, known_urls: Optional[set] = None,
+                       resolve_missing_images: bool = True) -> List[Dict]:
         try:
             host = _feed_host(feed_url)
             params = {"t": int(time.time() // 300)} if host in CACHE_BUSTED_HOSTS else None
@@ -218,7 +219,8 @@ class NewsFetcherService:
             # so one slow publisher does not block the entire feed refresh.
             known_urls = known_urls or set()
             missing_images = [article for article in articles
-                              if not article.get("image") and article.get("url") and article["url"] not in known_urls]
+                              if resolve_missing_images and not article.get("image")
+                              and article.get("url") and article["url"] not in known_urls]
             with ThreadPoolExecutor(max_workers=min(8, max(1, len(missing_images)))) as executor:
                 futures = {
                     executor.submit(self._fetch_og_image, article["url"]): article
@@ -324,7 +326,8 @@ class NewsFetcherService:
         with ThreadPoolExecutor(max_workers=min(8, len(articles))) as executor:
             return list(executor.map(lambda article: self._fetch_og_image(article["url"]), articles))
 
-    def fetch_all_sources(self, selected_platforms: Optional[List[str]] = None, known_urls: Optional[set] = None) -> List[Dict]:
+    def fetch_all_sources(self, selected_platforms: Optional[List[str]] = None, known_urls: Optional[set] = None,
+                          resolve_missing_images: bool = True) -> List[Dict]:
         """Fetch news from configured sources, optionally restricted to selected platforms."""
         all_articles = []
         selected = {name.strip().lower() for name in (selected_platforms or []) if name and name.strip()}
@@ -350,7 +353,7 @@ class NewsFetcherService:
             selected_feeds = [feed.strip() for feed in settings.RSS_FEEDS.split(",") if feed.strip()]
 
         def fetch_feed(feed_url):
-            return feed_url, self.fetch_from_rss(feed_url, known_urls)
+            return feed_url, self.fetch_from_rss(feed_url, known_urls, resolve_missing_images)
 
         with ThreadPoolExecutor(max_workers=min(6, max(1, len(selected_feeds)))) as executor:
             futures = [executor.submit(fetch_feed, feed_url) for feed_url in selected_feeds]

@@ -247,7 +247,7 @@ class NewsWorker:
             logger.error(f"Error processing article {url}: {e}", exc_info=True)
             return False
 
-    async def fetch_and_process_news(self, selected_platforms=None) -> Dict:
+    async def fetch_and_process_news(self, selected_platforms=None, quick_refresh=False) -> Dict:
         """Fetch news from sources and process them. Returns run stats.
         Serialized via a lock so overlapping calls (manual refresh vs.
         scheduled interval vs. pre-email refresh) never run concurrently and
@@ -256,9 +256,9 @@ class NewsWorker:
             logger.info("A news fetch cycle is already running; waiting for it to finish instead of starting a duplicate run.")
 
         async with self._fetch_lock:
-            return await self._fetch_and_process_news_locked(selected_platforms)
+            return await self._fetch_and_process_news_locked(selected_platforms, quick_refresh)
 
-    async def _fetch_and_process_news_locked(self, selected_platforms=None) -> Dict:
+    async def _fetch_and_process_news_locked(self, selected_platforms=None, quick_refresh=False) -> Dict:
         logger.info("Starting news fetch cycle")
         stats = {"fetched": 0, "unique": 0, "saved": 0, "started_at": datetime.utcnow().isoformat()}
         try:
@@ -269,7 +269,7 @@ class NewsWorker:
             # up an image; this keeps repeated requests to publishers low.
             known_urls = {a.url for a in await storage_service.get_latest_articles(limit=500)}
             all_articles = await loop.run_in_executor(
-                None, self.news_fetcher.fetch_all_sources, selected_platforms, known_urls)
+                None, self.news_fetcher.fetch_all_sources, selected_platforms, known_urls, not quick_refresh)
             stats["fetched"] = len(all_articles)
             logger.info(f"Total articles fetched: {len(all_articles)}")
 
@@ -296,7 +296,7 @@ class NewsWorker:
                 article for article in recent
                 if not article.image_url and article.url
             ][:image_cache.BACKFILL_LIMIT]
-            if articles_without_image:
+            if articles_without_image and not quick_refresh:
                 image_rows = [{"url": article.url} for article in articles_without_image]
                 recovered_images = await loop.run_in_executor(
                     None, self.news_fetcher.fetch_missing_images, image_rows)
@@ -309,9 +309,12 @@ class NewsWorker:
                 stats["recovered_images_cached"] = await loop.run_in_executor(
                     None, image_cache.download_many, recovered_urls)
             missing = [a.image_url for a in recent if a.image_url and not image_cache.cached(a.image_url)]
-            stats["images_backfilled"] = await loop.run_in_executor(
-                None, image_cache.download_many, missing[:image_cache.BACKFILL_LIMIT])
-            stats["rescored"] = await self.rescore_recent_articles()
+            stats["images_backfilled"] = 0
+            stats["rescored"] = 0
+            if not quick_refresh:
+                stats["images_backfilled"] = await loop.run_in_executor(
+                    None, image_cache.download_many, missing[:image_cache.BACKFILL_LIMIT])
+                stats["rescored"] = await self.rescore_recent_articles()
 
             logger.info(f"News fetch cycle completed. {saved_count} new article(s) saved.")
         except Exception as e:

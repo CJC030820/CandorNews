@@ -158,7 +158,8 @@ async def test_worker_normalized_inputs_and_rescoring(monkeypatch):
 
 async def test_refresh_job_completion_and_ownership(client, auth, monkeypatch):
     gate=asyncio.Event()
-    async def work(platforms):
+    async def work(platforms, quick_refresh=False):
+        assert quick_refresh is True
         await gate.wait()
         return {'saved':2}
     monkeypatch.setattr(main.news_worker,'fetch_and_process_news',work)
