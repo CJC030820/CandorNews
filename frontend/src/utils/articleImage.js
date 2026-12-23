@@ -8,6 +8,20 @@ const API_URL = process.env.REACT_APP_API_URL ?? 'http://localhost:8080';
 // otherwise leave the card blank for a long time.
 export const IMAGE_TIMEOUT_MS = 8000;
 
+const bernamaImageAlternative = (imageUrl) => {
+  if (!imageUrl) return null;
+  try {
+    const url = new URL(imageUrl);
+    if (url.hostname === 'www.bernama.com' && url.pathname.startsWith('/storage/photos/')) {
+      url.hostname = 'web14.bernama.com';
+      return url.toString();
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+};
+
 // Image sources to try in order: the publisher's own image, then the copy the
 // backend stored when the article was collected (used when a publisher blocks
 // the browser or the link breaks).
@@ -20,7 +34,9 @@ export const articleImageSources = (article = {}) => {
   // the cache on demand using Bernama's alternate image host.
   const isBernama = String(article.source || '').toLowerCase().includes('bernama');
   const preferStored = article.imageStored || isBernama;
-  const order = preferStored ? [stored, article.image] : [article.image, stored];
+  const order = isBernama
+    ? [stored, bernamaImageAlternative(article.image), article.image]
+    : preferStored ? [stored, article.image] : [article.image, stored];
   return order.filter(Boolean);
 };
 
