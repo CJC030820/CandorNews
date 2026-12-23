@@ -292,6 +292,22 @@ class NewsWorker:
             stats["images_cached"] = await loop.run_in_executor(None, image_cache.download_many, saved_images)
             # Self-repair: retry recent articles whose image is still missing.
             recent = await storage_service.get_latest_articles(limit=500)
+            articles_without_image = [
+                article for article in recent
+                if not article.image_url and article.url
+            ][:image_cache.BACKFILL_LIMIT]
+            if articles_without_image:
+                image_rows = [{"url": article.url} for article in articles_without_image]
+                recovered_images = await loop.run_in_executor(
+                    None, self.news_fetcher.fetch_missing_images, image_rows)
+                recovered_urls = []
+                for article, image_url in zip(articles_without_image, recovered_images):
+                    if image_url:
+                        await storage_service.update_article_fields(article.id, {"image_url": image_url})
+                        recovered_urls.append(image_url)
+                stats["images_recovered"] = len(recovered_urls)
+                stats["recovered_images_cached"] = await loop.run_in_executor(
+                    None, image_cache.download_many, recovered_urls)
             missing = [a.image_url for a in recent if a.image_url and not image_cache.cached(a.image_url)]
             stats["images_backfilled"] = await loop.run_in_executor(
                 None, image_cache.download_many, missing[:image_cache.BACKFILL_LIMIT])

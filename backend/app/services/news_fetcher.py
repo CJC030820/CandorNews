@@ -312,6 +312,18 @@ class NewsFetcherService:
             logger.debug(f"Could not fetch OG image for {article_url}: {e}")
             return None
 
+    def fetch_missing_images(self, articles: List[Dict]) -> List[Optional[str]]:
+        """Retry page image lookup for recent stored articles that lacked one.
+
+        Publisher pages can briefly time out or omit metadata while an article
+        is being published. Retrying in later collection cycles lets those
+        stories recover instead of keeping a permanent placeholder.
+        """
+        if not articles:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(articles))) as executor:
+            return list(executor.map(lambda article: self._fetch_og_image(article["url"]), articles))
+
     def fetch_all_sources(self, selected_platforms: Optional[List[str]] = None, known_urls: Optional[set] = None) -> List[Dict]:
         """Fetch news from configured sources, optionally restricted to selected platforms."""
         all_articles = []

@@ -103,3 +103,20 @@ async def test_collection_repairs_missing_images_of_recent_articles(cache_dir, m
     stats = await worker.fetch_and_process_news()
     assert stats["images_backfilled"] == 1
     assert image_cache.cached(BERNAMA) is not None
+
+
+async def test_collection_retries_articles_saved_without_an_image(cache_dir, monkeypatch):
+    stored = await storage_service.create_article(article_data(
+        source="BERNAMA - English Version", url="https://www.bernama.com/en/news.php?id=old", image_url=None))
+    worker = NewsWorker()
+    monkeypatch.setattr(worker.news_fetcher, "fetch_all_sources", Mock(return_value=[]))
+    monkeypatch.setattr(worker, "rescore_recent_articles", AsyncMock(return_value=0))
+    monkeypatch.setattr(worker.news_fetcher, "fetch_missing_images", Mock(return_value=[BERNAMA]))
+    monkeypatch.setattr(image_cache.requests, "get", lambda url, **kw: _image())
+
+    stats = await worker.fetch_and_process_news()
+
+    updated = await storage_service.get_article_by_id(stored.id)
+    assert stats["images_recovered"] == 1
+    assert updated.image_url == BERNAMA
+    assert image_cache.cached(BERNAMA) is not None
