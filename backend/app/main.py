@@ -591,10 +591,35 @@ _DETAIL_ONLY = ("trustExplanation", "trustComponents", "trustWeights", "relatedR
 async def _list_with_updates(articles) -> list:
     """News-card fields, plus how many updates each article's developing story
     has in total (the feed only holds the latest articles, so it cannot count
-    older updates itself)."""
-    counts = await storage_service.count_thread_updates({a.thread_id for a in articles if a.thread_id})
-    items = []
+    older updates itself). Also hides same-publisher reposts with identical
+    normalized headlines (e.g. an article moved to another section or given a
+    new ID by the same outlet)."""
+    from app.services.deduplicator import (
+        _is_eligible_for_title_dedup,
+        _publisher_domain,
+        normalize_title,
+    )
+    # Keep the best-scored (earliest on tie) copy when one publisher reposts the same headline.
+    deduped = []
+    seen_pos = {}
     for article in articles:
+        domain = _publisher_domain(article.url)
+        norm_title = normalize_title(article.title)
+        if domain and _is_eligible_for_title_dedup(norm_title):
+            key = (domain, norm_title)
+            if key in seen_pos:
+                idx = seen_pos[key]
+                prev = deduped[idx]
+                prev_score = prev.trust_score if prev.trust_version == SCORE_VERSION else -1
+                curr_score = article.trust_score if article.trust_version == SCORE_VERSION else -1
+                if curr_score > prev_score:
+                    deduped[idx] = article
+                continue
+            seen_pos[key] = len(deduped)
+        deduped.append(article)
+    counts = await storage_service.count_thread_updates({a.thread_id for a in deduped if a.thread_id})
+    items = []
+    for article in deduped:
         item = _article_to_feed_dict(article, detail=False)
         if counts.get(article.thread_id, 0) > 1:
             item["threadUpdates"] = counts[article.thread_id]

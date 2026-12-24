@@ -301,26 +301,63 @@ class NewsWorker:
         return stats
 
     async def _fetch_and_save_locked(self, selected_platforms, quick_refresh, stats, loop):
+        from app.services.deduplicator import (
+            _is_eligible_for_title_dedup,
+            _meaningful_words,
+            _publisher_domain,
+            normalize_title,
+            normalize_url,
+        )
         logger.info("Starting news fetch cycle")
         saved_images: List[str] = []
+        stats["duplicates_skipped"] = 0
         try:
-            # Projected URL-only lookup avoids loading 500 full documents.
-            known_urls = await storage_service.get_recent_urls(limit=2000)
+            # First check (before fetching): load lightweight URL + normalized
+            # headline signatures from recent completed articles so duplicate
+            # reposts never trigger publisher OG-image fetches.
+            (known_urls, known_norm_urls, known_titles_by_domain,
+             known_title_words_by_domain) = await storage_service.get_recent_article_signatures(limit=3000)
             all_articles = await loop.run_in_executor(
-                None, self.news_fetcher.fetch_all_sources, selected_platforms, known_urls, not quick_refresh)
+                None,
+                self.news_fetcher.fetch_all_sources,
+                selected_platforms,
+                known_urls,
+                not quick_refresh,
+                known_titles_by_domain,
+            )
             stats["fetched"] = len(all_articles)
             logger.info(f"Total articles fetched: {len(all_articles)}")
 
-            # Deduplicate within this batch
+            # Deduplicate within this batch (normalized URLs + normalized/fuzzy headlines)
             unique_articles = self.deduplicator.remove_duplicates(all_articles)
             stats["unique"] = len(unique_articles)
             logger.info(f"After deduplication: {len(unique_articles)} articles")
 
-            # Batch-check already-stored URLs in one indexed query instead of
-            # querying MongoDB once per article in the loop below.
+            # Second check (before processing/saving):
+            # 1) Indexed batch lookup on exact stored URLs (covers older articles beyond 3000 too).
+            # 2) Canonical URL + same-publisher normalized/fuzzy headline check against recent DB.
             candidate_urls = [a["url"] for a in unique_articles if a.get("url")]
             existing_urls = await storage_service.get_existing_urls(candidate_urls)
-            new_articles = [a for a in unique_articles if a.get("url") not in existing_urls]
+            new_articles = []
+            duplicates_skipped = 0
+            for article in unique_articles:
+                url = article.get("url")
+                title = article.get("title")
+                if not url or url in existing_urls:
+                    duplicates_skipped += 1
+                    continue
+                if self.deduplicator.is_duplicate_of_existing(
+                    url,
+                    title,
+                    known_norm_urls,
+                    known_titles_by_domain,
+                    known_title_words_by_domain=known_title_words_by_domain,
+                ):
+                    duplicates_skipped += 1
+                    logger.debug(f"Skipping duplicate already in DB: {title} ({url})")
+                    continue
+                new_articles.append(article)
+            stats["duplicates_skipped"] = duplicates_skipped
 
             saved_count = 0
             if new_articles:
@@ -329,11 +366,30 @@ class NewsWorker:
                     saved = await self.process_article(article, skip_existing_check=True)
                     if saved:
                         saved_count += 1
+                        # Update in-memory signatures immediately so later variants
+                        # in the same cycle cannot slip past the double check.
+                        url = article.get("url")
+                        title = article.get("title")
+                        nu = normalize_url(url)
+                        if nu:
+                            known_norm_urls.add(nu)
+                        domain = _publisher_domain(url)
+                        nt = normalize_title(title)
+                        if domain and _is_eligible_for_title_dedup(nt):
+                            exact_set = known_titles_by_domain.setdefault(domain, set())
+                            if nt not in exact_set:
+                                exact_set.add(nt)
+                                known_title_words_by_domain.setdefault(domain, []).append(
+                                    (nt, _meaningful_words(nt))
+                                )
                         img = article.get("image")
                         if img:
                             saved_images.append(img)
             stats["saved"] = saved_count
-            logger.info(f"News fetch cycle completed. {saved_count} new article(s) saved.")
+            logger.info(
+                f"News fetch cycle completed. {saved_count} new article(s) saved, "
+                f"{duplicates_skipped} duplicate(s) skipped."
+            )
         except Exception as e:
             logger.error(f"Error in fetch and process news: {e}", exc_info=True)
             stats["error"] = str(e)

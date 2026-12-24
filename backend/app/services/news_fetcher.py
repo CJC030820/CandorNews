@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional
 from app.core.config import settings
+from app.services.deduplicator import _is_eligible_for_title_dedup, _publisher_domain, normalize_title, normalize_url
 import logging
 
 _ORIG_REQUESTS_GET = requests.get
@@ -210,7 +211,8 @@ class NewsFetcherService:
             return []
 
     def fetch_from_rss(self, feed_url: str, known_urls: Optional[set] = None,
-                       resolve_missing_images: bool = True) -> List[Dict]:
+                       resolve_missing_images: bool = True,
+                       known_titles: Optional[Dict[str, set]] = None) -> List[Dict]:
         try:
             host = _feed_host(feed_url)
             params = {"t": int(time.time() // 300)} if host in CACHE_BUSTED_HOSTS else None
@@ -255,13 +257,33 @@ class NewsFetcherService:
                     "image": self._normalize_image_url(image_url, link)
                 })
 
-            # Many RSS feeds omit media fields even though the article page
-            # exposes an Open Graph image. Resolve those images concurrently
-            # so one slow publisher does not block the entire feed refresh.
+            # Double-check against known URLs (raw & canonical) and same-publisher
+            # headlines BEFORE opening publisher pages for Open Graph images.
             known_urls = known_urls or set()
-            missing_images = [article for article in articles
-                              if resolve_missing_images and not article.get("image")
-                              and article.get("url") and article["url"] not in known_urls]
+            known_norm_urls = {normalize_url(u) for u in known_urls if u}
+            known_norm_urls.discard("")
+            known_titles = known_titles or {}
+            missing_images = []
+            seen_feed_urls = set()
+            seen_feed_titles = set()
+            for article in articles:
+                if not resolve_missing_images or article.get("image") or not article.get("url"):
+                    continue
+                url = article["url"]
+                norm_url = normalize_url(url)
+                domain = _publisher_domain(url)
+                norm_title = normalize_title(article.get("title"))
+                if url in known_urls or (norm_url and norm_url in known_norm_urls):
+                    continue
+                if norm_url and norm_url in seen_feed_urls:
+                    continue
+                if _is_eligible_for_title_dedup(norm_title):
+                    if norm_title in known_titles.get(domain, ()) or (domain, norm_title) in seen_feed_titles:
+                        continue
+                    seen_feed_titles.add((domain, norm_title))
+                if norm_url:
+                    seen_feed_urls.add(norm_url)
+                missing_images.append(article)
             if missing_images:
                 with ThreadPoolExecutor(max_workers=min(12, len(missing_images))) as executor:
                     futures = {
@@ -403,7 +425,8 @@ class NewsFetcherService:
             return list(executor.map(lambda article: self._fetch_og_image(article["url"]), articles))
 
     def fetch_all_sources(self, selected_platforms: Optional[List[str]] = None, known_urls: Optional[set] = None,
-                          resolve_missing_images: bool = True) -> List[Dict]:
+                          resolve_missing_images: bool = True,
+                          known_titles: Optional[Dict[str, set]] = None) -> List[Dict]:
         """Fetch news from configured sources, optionally restricted to selected platforms."""
         all_articles = []
         selected = {name.strip().lower() for name in (selected_platforms or []) if name and name.strip()}
@@ -429,7 +452,9 @@ class NewsFetcherService:
             selected_feeds = [feed.strip() for feed in settings.RSS_FEEDS.split(",") if feed.strip()]
 
         def fetch_feed(feed_url):
-            return feed_url, self.fetch_from_rss(feed_url, known_urls, resolve_missing_images)
+            if known_titles is None:
+                return feed_url, self.fetch_from_rss(feed_url, known_urls, resolve_missing_images)
+            return feed_url, self.fetch_from_rss(feed_url, known_urls, resolve_missing_images, known_titles)
 
         with ThreadPoolExecutor(max_workers=min(10, max(1, len(selected_feeds)))) as executor:
             futures = [executor.submit(fetch_feed, feed_url) for feed_url in selected_feeds]

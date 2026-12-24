@@ -174,6 +174,43 @@ class StorageService:
         cursor = self.articles.find({}, {"url": 1, "_id": 0}).sort("published_date", -1).limit(limit)
         return {doc["url"] async for doc in cursor if doc.get("url")}
 
+    async def get_recent_article_signatures(self, limit: int = 3000):
+        """Return lightweight dedup signatures from the most recent completed
+        articles in one index-covered projection query:
+        (raw_urls, norm_urls, norm_titles_by_domain, title_words_by_domain)."""
+        from app.services.deduplicator import (
+            _is_eligible_for_title_dedup,
+            _meaningful_words,
+            _publisher_domain,
+            normalize_title,
+            normalize_url,
+        )
+        raw_urls = set()
+        norm_urls = set()
+        titles_by_domain = {}
+        title_words_by_domain = {}
+        cursor = self.articles.find(
+            {"processing_status": "completed"},
+            {"url": 1, "title": 1, "_id": 0},
+        ).sort("published_date", -1).limit(limit)
+        async for doc in cursor:
+            url = doc.get("url")
+            title = doc.get("title")
+            if url:
+                raw_urls.add(url)
+                nu = normalize_url(url)
+                if nu:
+                    norm_urls.add(nu)
+            if url and title:
+                domain = _publisher_domain(url)
+                nt = normalize_title(title)
+                if domain and _is_eligible_for_title_dedup(nt):
+                    exact_set = titles_by_domain.setdefault(domain, set())
+                    if nt not in exact_set:
+                        exact_set.add(nt)
+                        title_words_by_domain.setdefault(domain, []).append((nt, _meaningful_words(nt)))
+        return raw_urls, norm_urls, titles_by_domain, title_words_by_domain
+
     async def get_existing_urls(self, urls: List[str]) -> set:
         """Return the subset of `urls` already stored, in a single indexed query."""
         unique = [u for u in set(urls) if u]
