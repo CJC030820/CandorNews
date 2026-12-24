@@ -8,6 +8,7 @@ from fastapi.encoders import jsonable_encoder
 from uuid import uuid4
 from pymongo.errors import DuplicateKeyError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 import os
@@ -50,6 +51,9 @@ app = FastAPI(
     description="API for the news intelligence system",
     version="1.0.0"
 )
+
+# Compress JSON API responses (especially helpful when not behind Caddy's gzip).
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # CORS middleware
 app.add_middleware(
@@ -112,9 +116,10 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    for task in list(refresh_tasks):
+    bg_tasks = list(getattr(news_worker, "_bg_tasks", ()))
+    for task in list(refresh_tasks) + bg_tasks:
         task.cancel()
-    await asyncio.gather(*refresh_tasks, return_exceptions=True)
+    await asyncio.gather(*refresh_tasks, *bg_tasks, return_exceptions=True)
     try:
         email_scheduler.shutdown(wait=False)
     except Exception:
@@ -540,6 +545,8 @@ def _clean_display_text(value) -> str:
 
 def _article_to_feed_dict(article, detail: bool = True) -> dict:
     """Convert a stored ArticleInDB into the shape the frontend expects."""
+    if not detail:
+        return _list_fields(article)
     published = article.published_date
     if published.tzinfo is None:
         published = published.replace(tzinfo=timezone.utc)
@@ -555,7 +562,7 @@ def _article_to_feed_dict(article, detail: bool = True) -> dict:
         "category": article.topic,
         "categories": categories,
         "image": article.image_url or None,
-        "imageStored": bool(article.image_url and image_cache.cached(article.image_url)),
+        "imageStored": bool(article.image_url and image_cache.has_cached(article.image_url)),
         "url": article.url,
         "author": article.author,
         "sentiment": article.sentiment,
@@ -571,7 +578,7 @@ def _article_to_feed_dict(article, detail: bool = True) -> dict:
         "threadId": article.thread_id or article.story_id or article.id,
         "trustVersion": article.trust_version,
         "trustScoredAt": article.trust_scored_at.isoformat() + "Z" if article.trust_scored_at else None
-    } if detail else _list_fields(article)
+    }
 
 
 # Fields a news card, search result or ranking needs. The detailed trust
@@ -596,10 +603,31 @@ async def _list_with_updates(articles) -> list:
 
 
 def _list_fields(article) -> dict:
-    full = _article_to_feed_dict(article, detail=True)
-    for key in _DETAIL_ONLY:
-        full.pop(key, None)
-    return full
+    """Build the light feed-card dictionary directly without detail-only fields."""
+    published = article.published_date
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    date_str = published.isoformat() if hasattr(published, "isoformat") else str(published)
+    categories = getattr(article, "topics", None) or ([article.topic] if article.topic else [])
+    return {
+        "id": article.id,
+        "title": _clean_display_text(article.title),
+        "source": _clean_display_text(article.source),
+        "description": _clean_display_text(article.summary or article.description or ""),
+        "date": date_str,
+        "trustScore": article.trust_score if article.trust_version == SCORE_VERSION else None,
+        "category": article.topic,
+        "categories": categories,
+        "image": article.image_url or None,
+        "imageStored": bool(article.image_url and image_cache.has_cached(article.image_url)),
+        "url": article.url,
+        "author": article.author,
+        "sentiment": article.sentiment,
+        "toneLabel": getattr(article, "tone_label", None),
+        "trustLabel": article.trust_label,
+        "storyId": article.story_id or article.id,
+        "threadId": article.thread_id or article.story_id or article.id,
+    }
 
 
 # The feed only changes when the news worker saves or rescores articles, so the
@@ -627,8 +655,10 @@ async def get_feed(request: Request, user=Depends(get_current_user), topic: str 
     version = (id(storage_service.articles), storage_service.articles_version, int(time.monotonic() // 300))
     cached = _feed_cache.get(key)
     if not cached or cached[0] != version:
-        articles = await storage_service.get_latest_articles(limit=limit, topic=topic)
-        total = await storage_service.count_articles()
+        articles, total = await asyncio.gather(
+            storage_service.get_latest_articles(limit=limit, topic=topic, light=True),
+            storage_service.count_articles(),
+        )
         payload = {
             "articles": await _list_with_updates(articles),
             "total_articles_in_db": total,

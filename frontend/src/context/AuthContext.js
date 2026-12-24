@@ -13,7 +13,13 @@ export const AuthProvider = ({ children }) => {
     headers: token ? { Authorization: `Bearer ${token}` } : {} }), [token]);
   const logout = useCallback(() => {
     setToken(''); setUser(null); localStorage.removeItem('token');
-    sessionStorage.removeItem('feedArticles');
+    try {
+      sessionStorage.removeItem('feedArticles');
+      sessionStorage.removeItem('feedVisibleCount');
+      Object.keys(sessionStorage).forEach((k) => {
+        if (k.startsWith('feedArticles:')) sessionStorage.removeItem(k);
+      });
+    } catch { /* storage unavailable */ }
   }, []);
 
   useEffect(() => {

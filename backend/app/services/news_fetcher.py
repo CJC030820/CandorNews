@@ -3,11 +3,36 @@ import feedparser
 import time
 import re
 import html
+import threading
+from requests.adapters import HTTPAdapter
 from urllib.parse import urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional
 from app.core.config import settings
 import logging
+
+_ORIG_REQUESTS_GET = requests.get
+_OG_MAX_BYTES = 64 * 1024  # og:image / twitter:image always live in <head>
+_thread_local = threading.local()
+
+
+def _get_session() -> requests.Session:
+    """Thread-local HTTP session with keep-alive connection pooling."""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _thread_local.session = session
+    return session
+
+
+def _http_get(url: str, **kwargs):
+    """Use a pooled keep-alive Session unless tests monkeypatched requests.get."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_session().get(url, **kwargs)
 
 # Publisher names for feeds whose own feed title is untidy
 # ("Malay Mail  -  Malaysia", "News – The Sun Malaysia").
@@ -40,9 +65,11 @@ def _safe_page_get(url: str, max_redirects: int = 3, **kwargs):
     for _ in range(max_redirects + 1):
         if not is_public_http_url(url):
             return None
-        response = requests.get(url, allow_redirects=False, **kwargs)
+        response = _http_get(url, allow_redirects=False, **kwargs)
         location = response.headers.get("Location") if hasattr(response, "headers") and response.headers else None
         if response.status_code in (301, 302, 303, 307, 308) and location:
+            if hasattr(response, "close"):
+                response.close()
             url = urljoin(url, location)
             continue
         return response
@@ -79,6 +106,9 @@ class NewsFetcherService:
     def __init__(self):
         self.newsapi_key = settings.NEWSAPI_KEY
         self.gnews_api_key = settings.GNEWS_API_KEY
+        # Conditional GET cache per RSS feed URL: {url: {"etag": str, "last_modified": str, "articles": list}}
+        self._feed_cache: Dict[str, Dict] = {}
+        self._feed_cache_lock = threading.Lock()
 
     def _make_request_with_retry(self, url: str, params: dict, max_retries: int = 3, backoff_factor: float = 0.5) -> requests.Response:
         """Make a GET request with retry logic.
@@ -184,12 +214,23 @@ class NewsFetcherService:
         try:
             host = _feed_host(feed_url)
             params = {"t": int(time.time() // 300)} if host in CACHE_BUSTED_HOSTS else None
-            response = requests.get(
+            headers = {"User-Agent": "Mozilla/5.0 (compatible; CandorNewsBot/1.0)"}
+            # Ask unchanged feeds to answer 304 Not Modified so we skip re-downloading/parsing XML.
+            with self._feed_cache_lock:
+                cached = self._feed_cache.get(feed_url)
+            if cached and requests.get is _ORIG_REQUESTS_GET:
+                if cached.get("etag"):
+                    headers["If-None-Match"] = cached["etag"]
+                if cached.get("last_modified"):
+                    headers["If-Modified-Since"] = cached["last_modified"]
+            response = _http_get(
                 feed_url,
                 params=params,
                 timeout=8,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; CandorNewsBot/1.0)"}
+                headers=headers
             )
+            if cached and getattr(response, "status_code", None) == 304:
+                return [dict(a) for a in cached.get("articles", [])]
             response.raise_for_status()
             feed = feedparser.parse(response.content)
             source_name = FEED_SOURCE_NAMES.get(host) or feed.feed.get("title", "Unknown")
@@ -221,17 +262,31 @@ class NewsFetcherService:
             missing_images = [article for article in articles
                               if resolve_missing_images and not article.get("image")
                               and article.get("url") and article["url"] not in known_urls]
-            with ThreadPoolExecutor(max_workers=min(8, max(1, len(missing_images)))) as executor:
-                futures = {
-                    executor.submit(self._fetch_og_image, article["url"]): article
-                    for article in missing_images
-                }
-                for future in as_completed(futures):
-                    article = futures[future]
-                    try:
-                        article["image"] = self._normalize_image_url(future.result(), article.get("url"))
-                    except Exception as exc:
-                        logger.debug(f"Could not resolve fallback image for {article.get('url')}: {exc}")
+            if missing_images:
+                with ThreadPoolExecutor(max_workers=min(12, len(missing_images))) as executor:
+                    futures = {
+                        executor.submit(self._fetch_og_image, article["url"]): article
+                        for article in missing_images
+                    }
+                    for future in as_completed(futures):
+                        article = futures[future]
+                        try:
+                            article["image"] = self._normalize_image_url(future.result(), article.get("url"))
+                        except Exception as exc:
+                            logger.debug(f"Could not resolve fallback image for {article.get('url')}: {exc}")
+
+            # Store conditional-GET validators only when the response carries real string headers.
+            resp_headers = getattr(response, "headers", None)
+            if isinstance(resp_headers, dict) or hasattr(resp_headers, "get"):
+                etag = resp_headers.get("ETag") if resp_headers is not None else None
+                last_modified = resp_headers.get("Last-Modified") if resp_headers is not None else None
+                if isinstance(etag, str) or isinstance(last_modified, str):
+                    with self._feed_cache_lock:
+                        self._feed_cache[feed_url] = {
+                            "etag": etag if isinstance(etag, str) else None,
+                            "last_modified": last_modified if isinstance(last_modified, str) else None,
+                            "articles": [dict(a) for a in articles],
+                        }
 
             return articles
         except Exception as e:
@@ -288,31 +343,52 @@ class NewsFetcherService:
 
     def _fetch_og_image(self, article_url: str) -> Optional[str]:
         """Fetch an article page and extract its Open Graph / Twitter card
-        image URL. Used as a last-resort fallback for RSS feeds (e.g.
-        Bernama) that don't include any image data in the feed itself.
-        Fails silently (returns None) so a slow/broken page never blocks
-        ingestion of the rest of the batch."""
+        image URL. Streams only the head (up to 64 KB) so large pages don't
+        slow down ingestion. Fails silently (returns None) so a slow/broken
+        page never blocks ingestion of the rest of the batch."""
+        response = None
         try:
             response = _safe_page_get(
                 article_url,
-                timeout=6,
+                timeout=(3, 5),
+                stream=True,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; CandorNewsBot/1.0)"}
             )
             if response is None or response.status_code != 200:
                 return None
-            html = response.text
+            # Stream only the <head> portion where OG/Twitter tags live.
+            html_chunk = ""
+            if hasattr(response, "iter_content"):
+                total = 0
+                parts = []
+                tail = ""
+                for chunk in response.iter_content(chunk_size=8192, decode_unicode=True):
+                    if not chunk:
+                        continue
+                    piece = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="ignore")
+                    parts.append(piece)
+                    total += len(piece)
+                    if "</head>" in (tail + piece).lower() or total >= _OG_MAX_BYTES:
+                        break
+                    tail = piece[-8:]
+                html_chunk = "".join(parts)
+            else:
+                html_chunk = (response.text or "")[:_OG_MAX_BYTES]
             for pattern in (
                 r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
                 r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
                 r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
             ):
-                match = re.search(pattern, html)
+                match = re.search(pattern, html_chunk)
                 if match:
                     return match.group(1)
             return None
         except Exception as e:
             logger.debug(f"Could not fetch OG image for {article_url}: {e}")
             return None
+        finally:
+            if response is not None and hasattr(response, "close"):
+                response.close()
 
     def fetch_missing_images(self, articles: List[Dict]) -> List[Optional[str]]:
         """Retry page image lookup for recent stored articles that lacked one.
@@ -323,7 +399,7 @@ class NewsFetcherService:
         """
         if not articles:
             return []
-        with ThreadPoolExecutor(max_workers=min(8, len(articles))) as executor:
+        with ThreadPoolExecutor(max_workers=min(12, len(articles))) as executor:
             return list(executor.map(lambda article: self._fetch_og_image(article["url"]), articles))
 
     def fetch_all_sources(self, selected_platforms: Optional[List[str]] = None, known_urls: Optional[set] = None,
@@ -355,7 +431,7 @@ class NewsFetcherService:
         def fetch_feed(feed_url):
             return feed_url, self.fetch_from_rss(feed_url, known_urls, resolve_missing_images)
 
-        with ThreadPoolExecutor(max_workers=min(6, max(1, len(selected_feeds)))) as executor:
+        with ThreadPoolExecutor(max_workers=min(10, max(1, len(selected_feeds)))) as executor:
             futures = [executor.submit(fetch_feed, feed_url) for feed_url in selected_feeds]
             for future in as_completed(futures):
                 feed_url, rss_articles = future.result()

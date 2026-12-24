@@ -19,6 +19,48 @@ class StorageService:
         self.interactions = self.db.interactions
         self.source_credibility = self.db.source_credibility
         self.user_library = self.db.user_library
+        # In-memory cache for source_credibility (tiny, rarely changes).
+        # Keyed by collection object identity so test fixtures swapping the
+        # collection always get a fresh cache.
+        self._cred_cache_col_id = None
+        self._cred_cache = {}
+        self._cred_cache_loaded_at = 0.0
+
+    _CRED_CACHE_TTL = 300.0  # 5 minutes
+
+    # Fields omitted when querying articles purely for feed list cards.
+    _FEED_LIST_PROJECTION = {
+        "content_excerpt": 0,
+        "keywords": 0,
+        "trust_explanation": 0,
+        "trust_components": 0,
+        "trust_weights": 0,
+        "trust_evidence": 0,
+        "trust_content_checks": 0,
+        "trust_scored_at": 0,
+        "sentiment_score": 0,
+    }
+
+    # Minimal projection for corroboration / story grouping / thread indexing.
+    _MATCH_PROJECTION = {
+        "_id": 1,
+        "title": 1,
+        "url": 1,
+        "source": 1,
+        "published_date": 1,
+        "description": 1,
+        "content_excerpt": 1,
+        "summary": 1,
+        "topic": 1,
+        "keywords": 1,
+        "story_id": 1,
+        "thread_id": 1,
+        "sentiment": 1,
+        "tone_label": 1,
+        "trust_score": 1,
+        "trust_version": 1,
+        "processing_status": 1,
+    }
 
     async def ensure_indexes(self):
         """Create indexes needed for data integrity (safe to call repeatedly)."""
@@ -44,8 +86,11 @@ class StorageService:
             await self.articles.create_index([("processing_status", 1), ("published_date", -1)])
             # Related-report lookup during trust scoring (shared keywords, last 72 h).
             await self.articles.create_index([("keywords", 1), ("published_date", -1)])
+            # Fast lookup for articles still on an older trust-score formula.
+            await self.articles.create_index([("processing_status", 1), ("trust_version", 1), ("published_date", -1)])
             await self.articles.create_index("story_id")
             await self.articles.create_index("thread_id")
+            await self.source_credibility.create_index("domain")
         except Exception as exc:
             logger.warning(f"Could not ensure article query indexes: {exc}")
 
@@ -124,6 +169,19 @@ class StorageService:
             return ArticleInDB(**article_doc)
         return None
 
+    async def get_recent_urls(self, limit: int = 2000) -> set:
+        """Return URLs of the most recent articles without loading full documents."""
+        cursor = self.articles.find({}, {"url": 1, "_id": 0}).sort("published_date", -1).limit(limit)
+        return {doc["url"] async for doc in cursor if doc.get("url")}
+
+    async def get_existing_urls(self, urls: List[str]) -> set:
+        """Return the subset of `urls` already stored, in a single indexed query."""
+        unique = [u for u in set(urls) if u]
+        if not unique:
+            return set()
+        cursor = self.articles.find({"url": {"$in": unique}}, {"url": 1, "_id": 0})
+        return {doc["url"] async for doc in cursor if doc.get("url")}
+
     async def get_articles_by_status(self, status: str, limit: int = 100) -> List[ArticleInDB]:
         cursor = self.articles.find({"processing_status": status}).limit(limit)
         articles = []
@@ -132,10 +190,11 @@ class StorageService:
             articles.append(ArticleInDB(**doc))
         return articles
 
-    async def get_latest_articles(self, limit: int = 50, topic: Optional[str] = None) -> List[ArticleInDB]:
+    async def get_latest_articles(self, limit: int = 50, topic: Optional[str] = None, light: bool = False) -> List[ArticleInDB]:
         """Return the most recently published completed articles, newest first.
         If `topic` is given, matches against either the primary `topic` field
-        or the `topics` array (an article can belong to up to 3 categories)."""
+        or the `topics` array (an article can belong to up to 3 categories).
+        When `light=True`, heavy detail-only fields are omitted by MongoDB."""
         excluded_topics = ["Education", "Lifestyle", "Property", "Malaysia", "World"]
         query = {
             "processing_status": "completed",
@@ -144,10 +203,13 @@ class StorageService:
         }
         if topic and topic.lower() != "all":
             query["$or"] = [{"topic": topic}, {"topics": topic}]
-        cursor = self.articles.find(query).sort("published_date", -1).limit(limit)
+        projection = self._FEED_LIST_PROJECTION if light else None
+        cursor = self.articles.find(query, projection).sort("published_date", -1).limit(limit)
         articles = []
         async for doc in cursor:
             doc["_id"] = str(doc["_id"])
+            if light:
+                doc.setdefault("keywords", [])
             articles.append(ArticleInDB(**doc))
         return articles
 
@@ -229,7 +291,10 @@ class StorageService:
         return await self.articles.count_documents(query) if query else 0
 
     async def count_articles(self) -> int:
-        return await self.articles.count_documents({})
+        try:
+            return await self.articles.estimated_document_count()
+        except Exception:
+            return await self.articles.count_documents({})
 
     async def find_articles_by_keywords(self, keywords: List[str], exclude_url: str, hours: int = 72, limit: int = 100) -> List[ArticleInDB]:
         """Find recently-ingested articles (from any source) sharing at
@@ -248,7 +313,7 @@ class StorageService:
             "published_date": {"$gte": cutoff},
             "processing_status": "completed"
         }
-        cursor = self.articles.find(query).sort("published_date", -1).limit(limit)
+        cursor = self.articles.find(query, self._MATCH_PROJECTION).sort("published_date", -1).limit(limit)
         articles = []
         async for doc in cursor:
             doc["_id"] = str(doc["_id"])
@@ -265,7 +330,7 @@ class StorageService:
         query = {"keywords": {"$in": keywords}, "url": {"$ne": exclude_url},
                  "published_date": {"$gte": published - window, "$lte": published + window},
                  "processing_status": "completed"}
-        cursor = self.articles.find(query).sort("published_date", 1).limit(limit)
+        cursor = self.articles.find(query, self._MATCH_PROJECTION).sort("published_date", 1).limit(limit)
         articles = []
         async for doc in cursor:
             doc["_id"] = str(doc["_id"])
@@ -310,8 +375,11 @@ class StorageService:
                     {"$group": {"_id": "$thread_id", "stories": {"$addToSet": "$story_id"}}}]
         return {doc["_id"]: len(doc["stories"]) async for doc in self.articles.aggregate(pipeline)}
 
-    async def get_articles_since(self, since: datetime) -> List[ArticleInDB]:
-        cursor = self.articles.find({"processing_status": "completed", "published_date": {"$gte": since}}).sort("published_date", 1)
+    async def get_articles_since(self, since: datetime, projection: Optional[dict] = None) -> List[ArticleInDB]:
+        cursor = self.articles.find(
+            {"processing_status": "completed", "published_date": {"$gte": since}},
+            projection,
+        ).sort("published_date", 1)
         articles = []
         async for doc in cursor:
             doc["_id"] = str(doc["_id"])
@@ -403,18 +471,30 @@ class StorageService:
         return interactions
 
     # Source credibility methods
+    def invalidate_source_credibility_cache(self):
+        self._cred_cache = {}
+        self._cred_cache_loaded_at = 0.0
+
     async def create_source_credibility(self, source: SourceCredibilityCreate) -> SourceCredibilityInDB:
         result = await self.source_credibility.insert_one(source.dict())
         source_dict = source.dict()
         source_dict["_id"] = str(result.inserted_id)
+        self.invalidate_source_credibility_cache()
         return SourceCredibilityInDB(**source_dict)
 
     async def get_source_credibility_by_domain(self, domain: str) -> Optional[SourceCredibilityInDB]:
-        source_doc = await self.source_credibility.find_one({"domain": domain})
-        if source_doc:
-            source_doc["_id"] = str(source_doc["_id"])
-            return SourceCredibilityInDB(**source_doc)
-        return None
+        import time as _time
+        now = _time.monotonic()
+        col_id = id(self.source_credibility)
+        if col_id != self._cred_cache_col_id or (now - self._cred_cache_loaded_at) > self._CRED_CACHE_TTL:
+            cache = {}
+            async for doc in self.source_credibility.find():
+                doc["_id"] = str(doc["_id"])
+                cache[doc["domain"]] = SourceCredibilityInDB(**doc)
+            self._cred_cache_col_id = col_id
+            self._cred_cache = cache
+            self._cred_cache_loaded_at = now
+        return self._cred_cache.get(domain)
 
     async def get_all_source_credibility(self) -> List[SourceCredibilityInDB]:
         cursor = self.source_credibility.find()
@@ -470,6 +550,7 @@ class StorageService:
             docs = [SourceCredibilityCreate(**s).dict() for s in known_sources if s["domain"] not in existing]
             if docs:
                 await self.source_credibility.insert_many(docs)
+                self.invalidate_source_credibility_cache()
                 logger.info(f"Seeded {len(docs)} known source credibility records.")
         except Exception as exc:
             logger.warning(f"Could not seed source credibility: {exc}")

@@ -130,8 +130,12 @@ class NewsWorker:
         # as the periodic interval run). Without this, two cycles could both
         # fetch the same upstream articles and race on the same URLs.
         self._fetch_lock = asyncio.Lock()
+        # Separate lock for slow background maintenance (image recovery,
+        # backfill, rescoring) so manual quick refreshes never wait behind it.
+        self._maintenance_lock = asyncio.Lock()
+        self._bg_tasks = set()
 
-    async def process_article(self, raw_article: Dict) -> bool:
+    async def process_article(self, raw_article: Dict, skip_existing_check: bool = False) -> bool:
         """Process a single raw article through the pipeline. Returns True if
         it was newly saved, False if skipped (missing fields or already exists)."""
         url = raw_article.get("url")
@@ -147,9 +151,10 @@ class NewsWorker:
 
         try:
             # Skip articles we've already ingested (persistent dedup across runs)
-            existing = await storage_service.get_article_by_url(url)
-            if existing:
-                return False
+            if not skip_existing_check:
+                existing = await storage_service.get_article_by_url(url)
+                if existing:
+                    return False
 
             description = raw_article.get("description") or ""
             content = raw_article.get("content") or ""
@@ -234,8 +239,8 @@ class NewsWorker:
                 return False
             logger.info(f"Saved new article: {title}")
             try:
-                await story_grouper.assign_story(created)
-                created = await storage_service.get_article_by_id(created.id)
+                story_id = await story_grouper.assign_story(created)
+                created.story_id = story_id
                 if self._thread_index is None:
                     self._thread_index = await story_threads.build_index()
                 await story_threads.assign_thread(created, self._thread_index)
@@ -247,27 +252,60 @@ class NewsWorker:
             logger.error(f"Error processing article {url}: {e}", exc_info=True)
             return False
 
+    def _schedule_image_cache(self, image_urls: List[str]):
+        """Download newly saved article images in the background so manual
+        refreshes return immediately without waiting on slow image hosts."""
+        targets = [u for u in image_urls if u]
+        if not targets:
+            return
+        async def _run():
+            try:
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, image_cache.download_many, targets)
+                storage_service.bump_articles_version()
+            except Exception as exc:
+                logger.debug(f"Background image caching failed: {exc}")
+        task = asyncio.create_task(_run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     async def fetch_and_process_news(self, selected_platforms=None, quick_refresh=False) -> Dict:
         """Fetch news from sources and process them. Returns run stats.
-        Serialized via a lock so overlapping calls (manual refresh vs.
-        scheduled interval vs. pre-email refresh) never run concurrently and
-        race on inserting the same articles."""
+        Fetch + save is serialized via `_fetch_lock`. Slow maintenance
+        (image recovery, backfill, rescoring) runs under `_maintenance_lock`
+        so manual quick refreshes are never blocked behind maintenance."""
         if self._fetch_lock.locked():
             logger.info("A news fetch cycle is already running; waiting for it to finish instead of starting a duplicate run.")
 
-        async with self._fetch_lock:
-            return await self._fetch_and_process_news_locked(selected_platforms, quick_refresh)
-
-    async def _fetch_and_process_news_locked(self, selected_platforms=None, quick_refresh=False) -> Dict:
-        logger.info("Starting news fetch cycle")
         stats = {"fetched": 0, "unique": 0, "saved": 0, "started_at": datetime.utcnow().isoformat()}
+        saved_images: List[str] = []
+        loop = asyncio.get_running_loop()
+
+        async with self._fetch_lock:
+            stats, saved_images = await self._fetch_and_save_locked(selected_platforms, quick_refresh, stats, loop)
+
+        if quick_refresh:
+            stats["images_cached"] = 0
+            stats["images_backfilled"] = 0
+            stats["rescored"] = 0
+            if saved_images:
+                self._schedule_image_cache(saved_images)
+        elif "error" not in stats:
+            async with self._maintenance_lock:
+                await self._run_maintenance(stats, saved_images, loop)
+
+        stats["finished_at"] = datetime.utcnow().isoformat()
+        self.last_run_at = stats["finished_at"]
+        self.last_run_stats = stats
+        storage_service.bump_articles_version()      # image copies and run stats changed too
+        return stats
+
+    async def _fetch_and_save_locked(self, selected_platforms, quick_refresh, stats, loop):
+        logger.info("Starting news fetch cycle")
+        saved_images: List[str] = []
         try:
-            # NewsFetcherService uses blocking requests/feedparser calls, so
-            # run it in a worker thread to avoid stalling the event loop.
-            loop = asyncio.get_event_loop()
-            # Articles already stored do not need their page re-opened to look
-            # up an image; this keeps repeated requests to publishers low.
-            known_urls = {a.url for a in await storage_service.get_latest_articles(limit=500)}
+            # Projected URL-only lookup avoids loading 500 full documents.
+            known_urls = await storage_service.get_recent_urls(limit=2000)
             all_articles = await loop.run_in_executor(
                 None, self.news_fetcher.fetch_all_sources, selected_platforms, known_urls, not quick_refresh)
             stats["fetched"] = len(all_articles)
@@ -278,25 +316,42 @@ class NewsWorker:
             stats["unique"] = len(unique_articles)
             logger.info(f"After deduplication: {len(unique_articles)} articles")
 
-            # Process each article (skips ones already stored from prior runs)
-            self._thread_index = await story_threads.build_index()   # recent articles, to find updates
+            # Batch-check already-stored URLs in one indexed query instead of
+            # querying MongoDB once per article in the loop below.
+            candidate_urls = [a["url"] for a in unique_articles if a.get("url")]
+            existing_urls = await storage_service.get_existing_urls(candidate_urls)
+            new_articles = [a for a in unique_articles if a.get("url") not in existing_urls]
+
             saved_count = 0
-            saved_images = []
-            for article in unique_articles:
-                saved = await self.process_article(article)
-                if saved:
-                    saved_count += 1
-                    saved_images.append(article.get("image"))
+            if new_articles:
+                self._thread_index = await story_threads.build_index()   # recent articles, to find updates
+                for article in new_articles:
+                    saved = await self.process_article(article, skip_existing_check=True)
+                    if saved:
+                        saved_count += 1
+                        img = article.get("image")
+                        if img:
+                            saved_images.append(img)
             stats["saved"] = saved_count
+            logger.info(f"News fetch cycle completed. {saved_count} new article(s) saved.")
+        except Exception as e:
+            logger.error(f"Error in fetch and process news: {e}", exc_info=True)
+            stats["error"] = str(e)
+        return stats, saved_images
+
+    async def _run_maintenance(self, stats, saved_images, loop):
+        """Cache new images, recover missing ones, backfill older cache gaps,
+        and refresh recent trust scores. Runs outside `_fetch_lock`."""
+        try:
             # Keep a local copy of new images while the publisher is reachable.
             stats["images_cached"] = await loop.run_in_executor(None, image_cache.download_many, saved_images)
             # Self-repair: retry recent articles whose image is still missing.
-            recent = await storage_service.get_latest_articles(limit=500)
+            recent = await storage_service.get_latest_articles(limit=500, light=True)
             articles_without_image = [
                 article for article in recent
                 if not article.image_url and article.url
             ][:image_cache.BACKFILL_LIMIT]
-            if articles_without_image and not quick_refresh:
+            if articles_without_image:
                 image_rows = [{"url": article.url} for article in articles_without_image]
                 recovered_images = await loop.run_in_executor(
                     None, self.news_fetcher.fetch_missing_images, image_rows)
@@ -308,24 +363,13 @@ class NewsWorker:
                 stats["images_recovered"] = len(recovered_urls)
                 stats["recovered_images_cached"] = await loop.run_in_executor(
                     None, image_cache.download_many, recovered_urls)
-            missing = [a.image_url for a in recent if a.image_url and not image_cache.cached(a.image_url)]
-            stats["images_backfilled"] = 0
-            stats["rescored"] = 0
-            if not quick_refresh:
-                stats["images_backfilled"] = await loop.run_in_executor(
-                    None, image_cache.download_many, missing[:image_cache.BACKFILL_LIMIT])
-                stats["rescored"] = await self.rescore_recent_articles()
-
-            logger.info(f"News fetch cycle completed. {saved_count} new article(s) saved.")
+            missing = [a.image_url for a in recent if a.image_url and not image_cache.has_cached(a.image_url)]
+            stats["images_backfilled"] = await loop.run_in_executor(
+                None, image_cache.download_many, missing[:image_cache.BACKFILL_LIMIT])
+            stats["rescored"] = await self.rescore_recent_articles()
         except Exception as e:
-            logger.error(f"Error in fetch and process news: {e}", exc_info=True)
+            logger.error(f"Error in post-fetch maintenance: {e}", exc_info=True)
             stats["error"] = str(e)
-
-        stats["finished_at"] = datetime.utcnow().isoformat()
-        self.last_run_at = stats["finished_at"]
-        self.last_run_stats = stats
-        storage_service.bump_articles_version()      # image copies and run stats changed too
-        return stats
 
     async def retag_topics_once(self, migration_id: str = "topics-v2") -> int:
         """One time: classify every stored article again with the current topic
@@ -353,15 +397,40 @@ class NewsWorker:
     async def rescore_recent_articles(self):
         """Refresh the latest 500 records after each batch, plus up to 500 older
         records still scored with a previous formula (so every article moves to
-        the current formula within a few runs)."""
+        the current formula within a few runs). Uses an in-memory keyword index
+        over the last 72 hours instead of querying MongoDB per article."""
+        from datetime import timedelta
         articles = await storage_service.get_latest_articles(limit=500)
         seen = {a.id for a in articles}
         articles += [a for a in await storage_service.get_articles_with_old_score(SCORE_VERSION, limit=500)
                      if a.id not in seen]
+        if not articles:
+            self.last_rescore_changed = 0
+            return 0
+        # Build one in-memory keyword index for corroboration lookups (0 per-article DB queries).
+        cutoff = datetime.utcnow() - timedelta(hours=72)
+        recent_pool = await storage_service.get_articles_since(cutoff, projection=storage_service._MATCH_PROJECTION)
+        by_keyword: Dict[str, List[dict]] = {}
+        for item in sorted(recent_pool, key=lambda a: a.published_date, reverse=True):
+            item_dict = item.dict()
+            for kw in set(item.keywords or []):
+                by_keyword.setdefault(kw, []).append(item_dict)
         changed = 0
         for article in articles:
-            candidates = await storage_service.find_articles_by_keywords(article.keywords, article.url)
-            result = await self.trust_scorer.calculate_trust_score(article.dict(), [a.dict() for a in candidates])
+            candidates = []
+            if article.keywords:
+                seen_urls = {article.url}
+                matches = {}
+                for kw in article.keywords:
+                    for cand in by_keyword.get(kw, ()):
+                        curl = cand["url"]
+                        if curl not in seen_urls and curl not in matches:
+                            matches[curl] = cand
+                if matches:
+                    candidates = sorted(
+                        matches.values(), key=lambda c: c["published_date"], reverse=True
+                    )[:100]
+            result = await self.trust_scorer.calculate_trust_score(article.dict(), candidates)
             # Only write when the score or its evidence changed (the time stamp alone does not count).
             if any(getattr(article, k, None) != v for k, v in result.items() if k != "trust_scored_at"):
                 await storage_service.update_article_fields(article.id, result)

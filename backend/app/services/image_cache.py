@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path(os.getenv("IMAGE_CACHE_DIR", Path(__file__).resolve().parents[2] / "image_cache"))
 MAX_BYTES = 5 * 1024 * 1024
-TIMEOUT = 8
+TIMEOUT = (3, 5)  # (connect, read) timeouts so unreachable hosts fail fast
 MAX_REDIRECTS = 3
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CandorNewsBot/1.0)", "Accept": "image/*"}
 # Retry newly collected articles' images that are still missing (per cycle).
@@ -88,6 +88,14 @@ def is_public_http_url(url: Optional[str]) -> bool:
     return bool(infos)
 
 
+def has_cached(url: Optional[str]) -> bool:
+    """Fast existence check without reading the `.type` metadata file."""
+    if not url:
+        return False
+    path = CACHE_DIR / _key(url)
+    return path.is_file() and path.with_suffix(".type").is_file()
+
+
 def cached(url: Optional[str]) -> Optional[Tuple[Path, str]]:
     """Return (file path, content type) when an image for this URL is stored."""
     if not url:
@@ -103,7 +111,7 @@ def download(url: Optional[str]) -> bool:
     """Download one image into the cache (stored under the article's image
     URL). Tries the publisher's working image address first, then the
     original. Returns True when a copy is stored."""
-    if not url or cached(url):
+    if not url or has_cached(url):
         return bool(url)
     for candidate in source_candidates(url):
         for _attempt in range(2):  # one retry for a slow/timed-out server
@@ -153,8 +161,8 @@ def _fetch(source: str, key_url: str) -> Optional[bool]:
 
 
 def download_many(urls: Iterable[Optional[str]]) -> int:
-    targets = list(dict.fromkeys(u for u in urls if u and not cached(u)))
+    targets = list(dict.fromkeys(u for u in urls if u and not has_cached(u)))
     if not targets:
         return 0
-    with ThreadPoolExecutor(max_workers=min(6, len(targets))) as executor:
+    with ThreadPoolExecutor(max_workers=min(10, len(targets))) as executor:
         return sum(executor.map(download, targets))

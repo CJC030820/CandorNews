@@ -121,7 +121,7 @@ class ThreadIndex:
 async def build_index(now: Optional[datetime] = None) -> ThreadIndex:
     """Index of the last TERMS_WINDOW of articles (used during a collection run)."""
     since = (now or datetime.utcnow()) - TERMS_WINDOW
-    recent = await storage_service.get_articles_since(since)
+    recent = await storage_service.get_articles_since(since, projection=storage_service._MATCH_PROJECTION)
     index = ThreadIndex(recent)
     for article in recent:
         if article.thread_id:

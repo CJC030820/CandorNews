@@ -34,7 +34,35 @@ export const mapFeedArticle = article => ({...article, rawDate:article.date,
 const NEAR_TOP_PX = 300;
 const MINUTE_MS = 60 * 1000;
 const SORT_KEY = 'feedSortMode';
+const INITIAL_FEED_LIMIT = 60;
+const FULL_FEED_LIMIT = 500;
+const INITIAL_VISIBLE_CARDS = 30;
+const VISIBLE_CARDS_STEP = 30;
+const FEED_VISIBLE_KEY = 'feedVisibleCount';
 const readSort = () => { try { return localStorage.getItem(SORT_KEY) === 'newest' ? 'newest' : 'foryou'; } catch { return 'foryou'; } };
+const cacheKeyFor = (user) => {
+  const id = user?.id || user?.email;
+  return id ? `feedArticles:${id}` : null;
+};
+const readCachedFeed = (key) => {
+  if (!key) return null;
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch { return null; }
+};
+const writeCachedFeed = (key, articles) => {
+  if (!key) return;
+  try { sessionStorage.setItem(key, JSON.stringify(articles)); } catch { /* quota exceeded */ }
+};
+const readVisibleCount = () => {
+  try {
+    const saved = Number(sessionStorage.getItem(FEED_VISIBLE_KEY));
+    return Number.isFinite(saved) && saved > INITIAL_VISIBLE_CARDS ? saved : INITIAL_VISIBLE_CARDS;
+  } catch { return INITIAL_VISIBLE_CARDS; }
+};
 
 const FeedPage = ({ searchQuery = '', onSearchChange }) => {
   const { user, logout, getFeed, refreshFeed, getRefreshStatus, selectedTopics, searchArticles } = useAuth();
@@ -49,18 +77,22 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
   const feedPageRef = useRef(null);
   const [filter, setFilter] = useState('all');
 
-  const [rawArticles, setRawArticles] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const feedCacheKey = cacheKeyFor(user);
+  const initialCache = useMemo(() => readCachedFeed(feedCacheKey), [feedCacheKey]);
+  const [rawArticles, setRawArticles] = useState(() => initialCache || []);
+  const [loading, setLoading] = useState(() => !initialCache);
+  const [visibleCount, setVisibleCount] = useState(readVisibleCount);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [nowTick, setNowTick] = useState(Date.now());
   const alive = useRef(true);
   const busy = useRef(false);
   const restoredScroll = useRef(false);
+  const loadMoreRef = useRef(null);
   // Background reloads must not insert articles above the reader: iPhone
   // Safari does not keep the scroll position when content is added above,
   // so the list would jump. New articles wait behind a "new articles" button.
-  const articlesRef = useRef([]);
+  const articlesRef = useRef(initialCache || []);
   const pendingArticles = useRef(null);
   const [pendingCount, setPendingCount] = useState(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -80,11 +112,21 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
     pendingArticles.current = null;
     setPendingCount(0);
     setRawArticles(articles);
-  }, []);
+    writeCachedFeed(feedCacheKey, articles);
+  }, [feedCacheKey]);
 
-  const loadFeed = useCallback(async ({ background = false } = {}) => {
+  const loadFeed = useCallback(async ({ background = false, progressive = false } = {}) => {
     try {
-      const data = await getFeed({limit:500});
+      if (progressive && !background && articlesRef.current.length === 0) {
+        // Paint the first batch quickly before fetching the rest in the background.
+        const first = await getFeed({ limit: INITIAL_FEED_LIMIT });
+        if (!alive.current) return;
+        const firstBatch = (first.articles || []).map(mapFeedArticle);
+        applyArticles(firstBatch);
+        setLoading(false);
+        if (firstBatch.length < INITIAL_FEED_LIMIT) return;
+      }
+      const data = await getFeed({ limit: FULL_FEED_LIMIT });
       if (!alive.current) return;
       const next = (data.articles || []).map(mapFeedArticle);
       const known = new Set(articlesRef.current.map((a) => a.id));
@@ -95,10 +137,10 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
       } else {
         applyArticles(next);
       }
-    } catch { if (alive.current && !background) setError('Failed to load the latest news. Please try again.'); }
+    } catch { if (alive.current && !background && articlesRef.current.length === 0) setError('Failed to load the latest news. Please try again.'); }
     finally { if (alive.current) setLoading(false); }
   }, [getFeed, applyArticles]);
-  useEffect(() => { loadFeed(); }, [loadFeed]);
+  useEffect(() => { loadFeed({ progressive: true }); }, [loadFeed]);
 
   const showPendingArticles = useCallback(() => {
     if (pendingArticles.current) applyArticles(pendingArticles.current);
@@ -142,11 +184,12 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
     try {
       const job = await refreshFeed(followedPlatforms.map(platform => platform.name));
       let finished = false;
-      for (let attempt = 0; attempt < 120 && alive.current; attempt += 1) {
+      for (let attempt = 0; attempt < 100 && alive.current; attempt += 1) {
         const status = await getRefreshStatus(job.jobId);
         if (status.status === 'failed') throw new Error('Refresh failed. Please retry.');
         if (status.status === 'completed') { finished = true; break; }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        const delay = attempt < 20 ? 750 : 1500;
+        await new Promise(resolve => setTimeout(resolve, delay));
       }
       if (alive.current) {
         await loadFeed();
@@ -261,6 +304,37 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
       date: formatRelativeDate(a.rawDate, nowTick)
     }));
   }, [sortedArticles, nowTick]);
+
+  // Reset progressive card window when view/filter/search/sort changes.
+  const prevViewKey = useRef(`${filter}|${query}|${sortMode}`);
+  useEffect(() => {
+    const viewKey = `${filter}|${query}|${sortMode}`;
+    if (prevViewKey.current !== viewKey) {
+      prevViewKey.current = viewKey;
+      setVisibleCount(INITIAL_VISIBLE_CARDS);
+      try { sessionStorage.removeItem(FEED_VISIBLE_KEY); } catch { /* private mode */ }
+    }
+  }, [filter, query, sortMode]);
+
+  useEffect(() => {
+    if (visibleCount > INITIAL_VISIBLE_CARDS) {
+      try { sessionStorage.setItem(FEED_VISIBLE_KEY, String(visibleCount)); } catch { /* private mode */ }
+    }
+  }, [visibleCount]);
+
+  // Automatically reveal more cards as the reader scrolls down.
+  const hasMoreCards = visibleCount < displayArticles.length;
+  useEffect(() => {
+    const node = loadMoreRef.current;
+    if (!node || !hasMoreCards || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setVisibleCount((count) => count + VISIBLE_CARDS_STEP);
+      }
+    }, { rootMargin: '400px' });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMoreCards, displayArticles.length]);
 
   // Restore the feed position after its cards exist in the DOM.
   useEffect(() => {
@@ -399,7 +473,7 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
                 
               </div>
               
-              {refreshing && <p role="status">Collecting and analyzing articles. This may take a few minutes.</p>}
+              {refreshing && <p role="status">Fetching and analyzing the latest news...</p>}
             </div>
             {filter === 'all' && !searchActive && (
               <label className="feed-sort">
@@ -431,20 +505,33 @@ const FeedPage = ({ searchQuery = '', onSearchChange }) => {
                             <p>Fetching the latest news...</p>
             </div>
           ) : (
-            <div className="articles-grid" data-guide="articles">
-              {displayArticles.length > 0 ? (
-                displayArticles.map(article => (
-                  <ArticleCard key={article.id} article={article} />
-                ))
-              ) : (
-                <div className="no-results">
-                                    <h3>No articles found</h3>
-                  <p>{filter === 'all' && selectedTopics?.length && !searchQuery.trim()
-                    ? 'No recent articles match your interests yet. Try adding more interests, or hit "Refresh News" to fetch the latest.'
-                    : 'Try adjusting your search or filters, or hit "Refresh News" to fetch the latest.'}</p>
+            <>
+              <div className="articles-grid" data-guide="articles">
+                {displayArticles.length > 0 ? (
+                  displayArticles.slice(0, visibleCount).map(article => (
+                    <ArticleCard key={article.id} article={article} />
+                  ))
+                ) : (
+                  <div className="no-results">
+                    <h3>No articles found</h3>
+                    <p>{filter === 'all' && selectedTopics?.length && !searchQuery.trim()
+                      ? 'No recent articles match your interests yet. Try adding more interests, or hit "Refresh News" to fetch the latest.'
+                      : 'Try adjusting your search or filters, or hit "Refresh News" to fetch the latest.'}</p>
+                  </div>
+                )}
+              </div>
+              {hasMoreCards && (
+                <div ref={loadMoreRef} className="load-more-container">
+                  <button
+                    type="button"
+                    className="load-more-btn"
+                    onClick={() => setVisibleCount((count) => count + VISIBLE_CARDS_STEP)}
+                  >
+                    Show more articles ({displayArticles.length - visibleCount} remaining)
+                  </button>
                 </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </div>
