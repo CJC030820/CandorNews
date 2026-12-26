@@ -59,10 +59,26 @@ def _redact(text) -> str:
     return _SECRET_PARAM.sub(lambda m: m.group(1) + "***", str(text))
 
 
+def _normalize_article_url(url: Optional[str]) -> Optional[str]:
+    """Upgrade Bernama article links to https:// because their http:// server
+    currently redirects to a broken host (https://bernama.comen/...)."""
+    if not url:
+        return url
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "http" and host in {"bernama.com", "www.bernama.com"}:
+            return parsed._replace(scheme="https").geturl()
+    except ValueError:
+        return url
+    return url
+
+
 def _safe_page_get(url: str, max_redirects: int = 3, **kwargs):
     """GET a publisher page only if it (and every redirect) is on the public
     internet, so a feed link cannot make the server reach private addresses."""
     from app.services.image_cache import is_public_http_url
+    url = _normalize_article_url(url)
     for _ in range(max_redirects + 1):
         if not is_public_http_url(url):
             return None
@@ -71,7 +87,13 @@ def _safe_page_get(url: str, max_redirects: int = 3, **kwargs):
         if response.status_code in (301, 302, 303, 307, 308) and location:
             if hasattr(response, "close"):
                 response.close()
-            url = urljoin(url, location)
+            next_url = urljoin(url, location)
+            # Defensive repair for Bernama's malformed redirect missing the slash.
+            if next_url.startswith("https://bernama.comen/"):
+                next_url = "https://bernama.com/en/" + next_url[len("https://bernama.comen/"):]
+            elif next_url.startswith("http://bernama.comen/"):
+                next_url = "https://bernama.com/en/" + next_url[len("http://bernama.comen/"):]
+            url = _normalize_article_url(next_url)
             continue
         return response
     return None
@@ -241,7 +263,7 @@ class NewsFetcherService:
                 content = entry.get("content", [{}])[0].get("value") if entry.get("content") else None
                 raw_description = entry.get("description") or entry.get("summary")
                 image_url = self._extract_rss_image(entry, content, raw_description)
-                link = entry.get("link")
+                link = _normalize_article_url(entry.get("link"))
                 if not image_url and link:
                     # Avoid opening every article page during refresh. RSS
                     # media/enclosure images are already extracted above.

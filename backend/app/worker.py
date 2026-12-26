@@ -18,7 +18,7 @@ from app.services.keyword_extractor import KeywordExtractorService
 from app.services.storage import storage_service
 from app.core.config import settings
 import asyncio
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 # Characters of article text kept per article (read by the content checks of the trust score).
 CONTENT_EXCERPT_CHARS = 2000
@@ -252,16 +252,26 @@ class NewsWorker:
             logger.error(f"Error processing article {url}: {e}", exc_info=True)
             return False
 
-    def _schedule_image_cache(self, image_urls: List[str]):
-        """Download newly saved article images in the background so manual
-        refreshes return immediately without waiting on slow image hosts."""
+    def _schedule_image_cache(self, image_urls: List[str], missing_image_articles: Optional[List[Dict]] = None):
+        """Download newly saved article images (and resolve OG images for any
+        saved without one, e.g. Bernama) in the background so manual refreshes
+        return immediately without waiting on slow publisher hosts."""
         targets = [u for u in image_urls if u]
-        if not targets:
+        missing = list(missing_image_articles or [])
+        if not targets and not missing:
             return
         async def _run():
             try:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, image_cache.download_many, targets)
+                if missing:
+                    recovered = await loop.run_in_executor(
+                        None, self.news_fetcher.fetch_missing_images, missing)
+                    for row, img_url in zip(missing, recovered):
+                        if img_url:
+                            await storage_service.update_article_fields(row["id"], {"image_url": img_url})
+                            targets.append(img_url)
+                if targets:
+                    await loop.run_in_executor(None, image_cache.download_many, targets)
                 storage_service.bump_articles_version()
             except Exception as exc:
                 logger.debug(f"Background image caching failed: {exc}")
@@ -279,17 +289,19 @@ class NewsWorker:
 
         stats = {"fetched": 0, "unique": 0, "saved": 0, "started_at": datetime.utcnow().isoformat()}
         saved_images: List[str] = []
+        missing_image_articles: List[Dict] = []
         loop = asyncio.get_running_loop()
 
         async with self._fetch_lock:
-            stats, saved_images = await self._fetch_and_save_locked(selected_platforms, quick_refresh, stats, loop)
+            stats, saved_images, missing_image_articles = await self._fetch_and_save_locked(
+                selected_platforms, quick_refresh, stats, loop)
 
         if quick_refresh:
             stats["images_cached"] = 0
             stats["images_backfilled"] = 0
             stats["rescored"] = 0
-            if saved_images:
-                self._schedule_image_cache(saved_images)
+            if saved_images or missing_image_articles:
+                self._schedule_image_cache(saved_images, missing_image_articles)
         elif "error" not in stats:
             async with self._maintenance_lock:
                 await self._run_maintenance(stats, saved_images, loop)
@@ -310,6 +322,7 @@ class NewsWorker:
         )
         logger.info("Starting news fetch cycle")
         saved_images: List[str] = []
+        missing_image_articles: List[Dict] = []
         stats["duplicates_skipped"] = 0
         try:
             # First check (before fetching): load lightweight URL + normalized
@@ -385,6 +398,10 @@ class NewsWorker:
                         img = article.get("image")
                         if img:
                             saved_images.append(img)
+                        elif article.get("url"):
+                            saved_doc = await storage_service.get_article_by_url(article["url"])
+                            if saved_doc and not saved_doc.image_url:
+                                missing_image_articles.append({"id": saved_doc.id, "url": saved_doc.url})
             stats["saved"] = saved_count
             logger.info(
                 f"News fetch cycle completed. {saved_count} new article(s) saved, "
@@ -393,7 +410,7 @@ class NewsWorker:
         except Exception as e:
             logger.error(f"Error in fetch and process news: {e}", exc_info=True)
             stats["error"] = str(e)
-        return stats, saved_images
+        return stats, saved_images, missing_image_articles
 
     async def _run_maintenance(self, stats, saved_images, loop):
         """Cache new images, recover missing ones, backfill older cache gaps,
